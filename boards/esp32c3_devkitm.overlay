@@ -1,0 +1,116 @@
+/*
+ * Devicetree overlay for ESP32-C3 SuperMini (esp32c3_devkitm)
+ *
+ * Pinout:
+ *   - Onboard Status LED (led0): GPIO 8 (active-low IO8 LED)
+ *   - MPU-6050 (I2C0 @ 0x68):   SDA = GPIO 5, SCL = GPIO 6
+ *   - WeAct 1.54" E-Paper (SSD1681 on SPI2):
+ *       CS   = GPIO 10
+ *       SDA  = GPIO 7  (SPI2 MOSI)
+ *       SCL  = GPIO 4  (SPI2 SCLK)
+ *       D/C  = GPIO 3
+ *       RES  = GPIO 1
+ *       BUSY = GPIO 0
+ *   - Console: Built-in USB Serial/JTAG (&usb_serial) over the USB-C port
+ */
+
+#include <zephyr/dt-bindings/pinctrl/esp32c3-pinctrl.h>
+
+/ {
+	aliases {
+		led0 = &led0;
+	};
+
+	chosen {
+		zephyr,console = &usb_serial;
+		zephyr,shell-uart = &usb_serial;
+		zephyr,display = &ssd16xx_weact_154;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+		led0: led_0 {
+			gpios = <&gpio0 8 GPIO_ACTIVE_LOW>;
+			label = "Onboard IO8 LED";
+		};
+	};
+
+	mipi_dbi_weact_154 {
+		compatible = "zephyr,mipi-dbi-spi";
+		spi-dev = <&spi2>;
+		dc-gpios = <&gpio0 3 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&gpio0 1 GPIO_ACTIVE_LOW>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		ssd16xx_weact_154: ssd16xxfb@0 {
+			compatible = "solomon,ssd1681";
+			reg = <0>;
+			mipi-max-frequency = <4000000>;
+			width = <200>;
+			height = <200>;
+			busy-gpios = <&gpio0 0 GPIO_ACTIVE_HIGH>;
+
+			tssv = <0x80>;
+
+			full {
+				border-waveform = <0x05>;
+			};
+
+			/* Enables fast partial refresh (used for blinking / progress updates) */
+			partial {
+				border-waveform = <0x3c>;
+			};
+		};
+	};
+};
+
+&usb_serial {
+	status = "okay";
+};
+
+&pinctrl {
+	i2c0_default: i2c0_default {
+		group1 {
+			pinmux = <I2C0_SDA_GPIO5>,
+				 <I2C0_SCL_GPIO6>;
+			bias-pull-up;
+			drive-open-drain;
+			output-high;
+		};
+	};
+
+	spim2_default: spim2_default {
+		group1 {
+			pinmux = <SPIM2_SCLK_GPIO4>,
+				 <SPIM2_CSEL_GPIO10>;
+		};
+
+		group2 {
+			pinmux = <SPIM2_MOSI_GPIO7>;
+			output-low;
+		};
+	};
+};
+
+&i2c0 {
+	status = "okay";
+	clock-frequency = <I2C_BITRATE_STANDARD>;
+	pinctrl-0 = <&i2c0_default>;
+	pinctrl-names = "default";
+
+	mpu6050: mpu6050@68 {
+		compatible = "invensense,mpu6050";
+		reg = <0x68>;
+		gyro-fs = <1000>;
+		accel-fs = <4>;
+		status = "okay";
+	};
+};
+
+&spi2 {
+	status = "okay";
+	pinctrl-0 = <&spim2_default>;
+	pinctrl-names = "default";
+	cs-gpios = <&gpio0 10 GPIO_ACTIVE_LOW>;
+};
