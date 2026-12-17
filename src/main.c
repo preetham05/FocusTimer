@@ -57,8 +57,8 @@ LOG_MODULE_REGISTER(focus_cube, LOG_LEVEL_DBG);
 #define BUTTON_DEBOUNCE_MS      200
 
 /*
- * Glued MPU-6050 orientation calibration:
- *   - Sensor rests flat on the inner floor (accel Z ~= +10.3 m/s^2).
+ * Glued MPU-6050 orientation calibration (glued on vertical inner side wall):
+ *   - Normal upright cube position has sensor +Y pointing UP (accel Y ~= +10.0 m/s^2).
  *   - Cube rotation (90 deg quadrant / 180 deg flip facing front E-Paper)
  *     is around the sensor's +X axis (+dX = clockwise, -dX = anticlockwise).
  */
@@ -111,10 +111,10 @@ static int last_logged_remaining_min;
 /*
  * Compute E-Paper UI rotation (0 / 90 / 180 / 270 deg) from gravity in the
  * sensor's YZ plane so text and eyes always appear right-side up:
- *   - Home upright (Z ~= +9.8)         ->   0 deg
- *   - Turned 90 deg CW (Y ~= +9.8)     -> 270 deg (counter-rotates UI 90 deg CCW)
- *   - Turned 180 deg (Z ~= -9.8)       -> 180 deg
- *   - Turned 90 deg CCW (Y ~= -9.8)    ->  90 deg (counter-rotates UI 90 deg CW)
+ *   - Normal upright (Y ~= +9.8)       ->   0 deg
+ *   - Turned 90 deg CW (Z ~= -9.8)     -> 270 deg (counter-rotates UI 90 deg CCW)
+ *   - Turned 180 deg (Y ~= -9.8)       -> 180 deg
+ *   - Turned 90 deg CCW (Z ~= +9.8)    ->  90 deg (counter-rotates UI 90 deg CW)
  * Returns -1 if the cube is tilted mid-air / near 45 deg.
  */
 static int accel_to_display_rotation(double ay, double az)
@@ -126,10 +126,10 @@ static int accel_to_display_rotation(double ay, double az)
 		return -1;
 	}
 
-	if (abs_z > abs_y + 1.5) {
-		return (az >= 0.0) ? 0 : 180;
-	} else if (abs_y > abs_z + 1.5) {
-		return (ay >= 0.0) ? 270 : 90;
+	if (abs_y > abs_z + 1.5) {
+		return (ay >= 0.0) ? 0 : 180;
+	} else if (abs_z > abs_y + 1.5) {
+		return (az >= 0.0) ? 90 : 270;
 	}
 
 	return -1;
