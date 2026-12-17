@@ -2,26 +2,37 @@
  * E-paper display module (WeAct Studio 1.54" 200x200, SSD1681).
  *
  * Includes a companion "blinking eyes" idle mode (inspired by Mochi-style
- * robot eyes) and a framed Focus Timer screen when the cube is rotated.
+ * robot eyes), a framed Focus Timer screen when the cube is rotated, and
+ * 4-way (0 / 90 / 180 / 270 deg) framebuffer rotation so the screen stays
+ * upright on whichever cube face is resting on the desk.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <math.h>
 #include <string.h>
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/display.h>
 #include <zephyr/display/cfb.h>
+#include <zephyr/sys/atomic.h>
+#include <zephyr/sys/iterable_sections.h>
+#include <zephyr/sys/util.h>
 #include <zephyr/logging/log.h>
 
 #include "epaper_display.h"
 
 LOG_MODULE_REGISTER(epaper, LOG_LEVEL_DBG);
 
+STRUCT_SECTION_START_EXTERN(cfb_font);
+STRUCT_SECTION_END_EXTERN(cfb_font);
+
+#define EPAPER_WIDTH            200
+#define EPAPER_HEIGHT           200
+#define EPAPER_BUF_SIZE         ((EPAPER_WIDTH * EPAPER_HEIGHT) / 8)
+
 #define EPAPER_STACK_SIZE       4096
 #define EPAPER_PRIORITY         7
-#define EPAPER_QUEUE_LEN        4
+#define EPAPER_QUEUE_LEN        6
 
 /* Idle animation timing: eyes stay open, then blink (cheap partial refresh) */
 #define EYES_OPEN_HOLD_MS       12000
@@ -35,6 +46,7 @@ enum epaper_msg_type {
 	EPAPER_MSG_EYES_SLEEP,
 	EPAPER_MSG_TEXT,
 	EPAPER_MSG_SCREEN,
+	EPAPER_MSG_ROTATE,
 };
 
 struct epaper_msg {
@@ -53,35 +65,166 @@ static bool epaper_started;
 
 static const struct device *const display_dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_display));
 
+/* 200x200 1-bit VTILED MSB-first framebuffer matching SSD1681 normal scan mode */
+static uint8_t fb_buf[EPAPER_BUF_SIZE];
+static const struct cfb_font *active_font;
+static atomic_t target_rot_deg = ATOMIC_INIT(0);
+static int active_rot_deg;
+
 /*
  * Refresh strategy (SSD1681 via Zephyr ssd16xx driver):
- *   - full refresh   : scene changes (eyes <-> focus screen, sleep, startup).
- *                      Flashes black/white (~2 s) but clears ghosting.
+ *   - full refresh   : scene or orientation changes. Flashes black/white (~2 s)
+ *                      but clears ghosting.
  *   - partial refresh: small updates (eye blink/gaze, progress bar). Fast
- *                      (~0.5 s) and no flashing. A full refresh is forced every
+ *                      (~0.5 s) and no flashing. Forced full refresh every
  *                      FULL_REFRESH_EVERY partial updates.
- *
- * The driver waits on the BUSY pin before every command, so no extra delays
- * are needed here.
  */
 static int partials_since_full;
 
+static void fb_clear(void)
+{
+	memset(fb_buf, 0, sizeof(fb_buf));
+}
+
+static void fb_invert_all(void)
+{
+	for (size_t i = 0; i < sizeof(fb_buf); i++) {
+		fb_buf[i] = ~fb_buf[i];
+	}
+}
+
+static inline void fb_set_pixel(int x, int y)
+{
+	if (x < 0 || x >= EPAPER_WIDTH || y < 0 || y >= EPAPER_HEIGHT) {
+		return;
+	}
+
+	int rx;
+	int ry;
+
+	switch (active_rot_deg) {
+	case 90:
+		rx = (EPAPER_WIDTH - 1) - y;
+		ry = x;
+		break;
+	case 180:
+		rx = (EPAPER_WIDTH - 1) - x;
+		ry = (EPAPER_HEIGHT - 1) - y;
+		break;
+	case 270:
+		rx = y;
+		ry = (EPAPER_HEIGHT - 1) - x;
+		break;
+	case 0:
+	default:
+		rx = x;
+		ry = y;
+		break;
+	}
+
+	fb_buf[(ry / 8) * EPAPER_WIDTH + rx] |= BIT(7 - (ry % 8));
+}
+
+static void draw_hline(int x1, int x2, int y)
+{
+	if (x2 < x1) {
+		return;
+	}
+	for (int x = x1; x <= x2; x++) {
+		fb_set_pixel(x, y);
+	}
+}
+
+static void draw_vline(int x, int y1, int y2)
+{
+	if (y2 < y1) {
+		return;
+	}
+	for (int y = y1; y <= y2; y++) {
+		fb_set_pixel(x, y);
+	}
+}
+
+static void draw_rect(int x1, int y1, int x2, int y2)
+{
+	draw_hline(x1, x2, y1);
+	draw_hline(x1, x2, y2);
+	draw_vline(x1, y1, y2);
+	draw_vline(x2, y1, y2);
+}
+
+static void fb_print(const char *str, int x, int y)
+{
+	if (!active_font || !str) {
+		return;
+	}
+
+	const uint8_t fw = active_font->width;
+	const uint8_t fh = active_font->height;
+	const bool msb_first = (active_font->caps & CFB_FONT_MSB_FIRST) != 0;
+	const bool hpacked = (active_font->caps & CFB_FONT_MONO_HPACKED) != 0;
+	const size_t bytes_per_col = DIV_ROUND_UP(fh, 8U);
+	const size_t bytes_per_row = DIV_ROUND_UP(fw, 8U);
+	const size_t glyph_size = hpacked ? (fh * bytes_per_row) : (fw * bytes_per_col);
+
+	for (size_t i = 0; str[i] != '\0'; i++) {
+		uint8_t c = (uint8_t)str[i];
+
+		if (x + fw > EPAPER_WIDTH) {
+			x = 0;
+			y += fh;
+		}
+
+		if (c >= active_font->first_char && c <= active_font->last_char) {
+			const uint8_t *glyph = (const uint8_t *)active_font->data +
+					       (c - active_font->first_char) * glyph_size;
+
+			for (uint8_t gx = 0; gx < fw; gx++) {
+				for (uint8_t gy = 0; gy < fh; gy++) {
+					uint8_t b;
+					uint8_t bit_idx;
+
+					if (hpacked) {
+						b = glyph[gy * bytes_per_row + (gx / 8U)];
+						bit_idx = gx % 8U;
+					} else {
+						b = glyph[gx * bytes_per_col + (gy / 8U)];
+						bit_idx = gy % 8U;
+					}
+
+					uint8_t mask = msb_first ? BIT(7U - bit_idx) : BIT(bit_idx);
+
+					if (b & mask) {
+						fb_set_pixel(x + gx, y + gy);
+					}
+				}
+			}
+		}
+
+		x += fw;
+	}
+}
+
 static void present(bool full)
 {
+	struct display_buffer_descriptor desc = {
+		.buf_size = sizeof(fb_buf),
+		.width = EPAPER_WIDTH,
+		.height = EPAPER_HEIGHT,
+		.pitch = EPAPER_WIDTH,
+	};
+
 	if (!full && partials_since_full >= FULL_REFRESH_EVERY) {
 		full = true;
 	}
 
 	if (full) {
-		/* Blanking on: frame goes to controller RAM without refreshing ... */
 		display_blanking_on(display_dev);
-		cfb_framebuffer_finalize(display_dev);
-		/* ... blanking off: triggers one full-screen refresh. */
+		display_write(display_dev, 0, 0, &desc, fb_buf);
 		display_blanking_off(display_dev);
 		partials_since_full = 0;
 	} else {
-		/* Blanking off: driver uses the fast partial refresh profile. */
-		cfb_framebuffer_finalize(display_dev);
+		display_write(display_dev, 0, 0, &desc, fb_buf);
 		partials_since_full++;
 	}
 }
@@ -107,20 +250,8 @@ static int isqrt_int(int n)
 	return x;
 }
 
-static void draw_hline(int x1, int x2, int y)
-{
-	if (x2 < x1) {
-		return;
-	}
-	struct cfb_position p1 = {x1, y};
-	struct cfb_position p2 = {x2, y};
-
-	cfb_draw_line(display_dev, &p1, &p2);
-}
-
 /*
  * Draw one rounded-rectangle eye with a circular pupil cutout (or closed eyelid).
- * Matches the companion-cube look: rounded block eye + offset round pupil.
  */
 static void draw_single_eye(int x0, int y0, int w, int h,
 			    int pupil_dx, int pupil_dy, bool closed)
@@ -128,7 +259,6 @@ static void draw_single_eye(int x0, int y0, int w, int h,
 	const int r = 12; /* corner radius */
 
 	if (closed) {
-		/* Closed/blinking eye: thick rounded horizontal bar across the middle */
 		int ym = y0 + h / 2;
 		int bar_h = 12;
 		int by0 = ym - bar_h / 2;
@@ -143,7 +273,6 @@ static void draw_single_eye(int x0, int y0, int w, int h,
 		return;
 	}
 
-	/* Open eye: rounded rectangle with a circular pupil cutout */
 	int px = x0 + 22 + pupil_dx;
 	int py = y0 + 24 + pupil_dy;
 	int pr = 13;
@@ -185,33 +314,26 @@ static void draw_single_eye(int x0, int y0, int w, int h,
 	}
 }
 
-/*
- * Draw the pair of companion eyes on the 200x200 display.
- * Inverted framebuffer is used during eyes mode so the background is dark and
- * the eyes glow white with dark pupils, matching the reference photo.
- */
 static void draw_eyes_frame(int pupil_dx, int pupil_dy, bool closed, bool sleeping,
 			    bool full)
 {
-	cfb_framebuffer_clear(display_dev, false);
+	fb_clear();
 
-	/* Left and right eyes centered on 200x200 canvas */
 	draw_single_eye(26, 64, 62, 72, pupil_dx, pupil_dy, closed);
 	draw_single_eye(112, 64, 62, 72, pupil_dx, pupil_dy, closed);
 
 	if (sleeping) {
-		cfb_print(display_dev, "Zzz", 136, 16);
+		fb_print("Zzz", 136, 16);
 	}
 
-	/* Invert the 200x200 frame so background is black, eye sclera is white, and pupil is black */
-	cfb_invert_area(display_dev, 0, 0, 200, 200);
+	fb_invert_all();
 	present(full);
 }
 
 static void draw_text(const char *text)
 {
-	cfb_framebuffer_clear(display_dev, false);
-	cfb_print(display_dev, text, 0, 0);
+	fb_clear();
+	fb_print(text, 0, 0);
 	present(true);
 }
 
@@ -219,24 +341,18 @@ static void draw_screen(const struct epaper_msg *m, bool full)
 {
 	int progress_pct = m->progress_pct;
 
-	cfb_framebuffer_clear(display_dev, false);
+	fb_clear();
 
 	/* Outer border frame (200x200) */
-	struct cfb_position top_left = {4, 4};
-	struct cfb_position bottom_right = {195, 195};
-
-	cfb_draw_rect(display_dev, &top_left, &bottom_right);
+	draw_rect(4, 4, 195, 195);
 
 	/* Header divider line */
-	struct cfb_position line_start = {4, 38};
-	struct cfb_position line_end = {195, 38};
-
-	cfb_draw_line(display_dev, &line_start, &line_end);
+	draw_hline(4, 195, 38);
 
 	/* Text lines */
-	cfb_print(display_dev, m->title, 14, 12);
-	cfb_print(display_dev, m->main_line, 14, 65);
-	cfb_print(display_dev, m->sub_line, 14, 110);
+	fb_print(m->title, 14, 12);
+	fb_print(m->main_line, 14, 65);
+	fb_print(m->sub_line, 14, 110);
 
 	/* Progress bar */
 	if (progress_pct >= 0) {
@@ -244,19 +360,13 @@ static void draw_screen(const struct epaper_msg *m, bool full)
 			progress_pct = 100;
 		}
 
-		struct cfb_position bar_tl = {14, 155};
-		struct cfb_position bar_br = {185, 175};
-
-		cfb_draw_rect(display_dev, &bar_tl, &bar_br);
+		draw_rect(14, 155, 185, 175);
 
 		int fill_width = (167 * progress_pct) / 100;
 
 		if (fill_width > 0) {
 			for (int y = 157; y <= 173; y++) {
-				struct cfb_position p1 = {16, y};
-				struct cfb_position p2 = {16 + fill_width, y};
-
-				cfb_draw_line(display_dev, &p1, &p2);
+				draw_hline(16, 16 + fill_width, y);
 			}
 		}
 	}
@@ -266,42 +376,45 @@ static void draw_screen(const struct epaper_msg *m, bool full)
 
 static int display_setup(void)
 {
-	int ret;
-
 	if (!device_is_ready(display_dev)) {
 		LOG_ERR("Display %s not ready - check SPI wiring", display_dev->name);
 		return -ENODEV;
 	}
 
-	/* The SSD16xx driver only supports MONO01 (try it first to avoid an error log) */
 	if (display_set_pixel_format(display_dev, PIXEL_FORMAT_MONO01) != 0 &&
 	    display_set_pixel_format(display_dev, PIXEL_FORMAT_MONO10) != 0) {
 		LOG_ERR("Failed to set a mono pixel format");
 		return -ENOTSUP;
 	}
 
-	ret = cfb_framebuffer_init(display_dev);
-	if (ret != 0) {
-		LOG_ERR("cfb init failed: %d", ret);
-		return ret;
-	}
+	size_t num_fonts = 0;
+	const struct cfb_font *fonts = TYPE_SECTION_START(cfb_font);
 
-	/* The driver already cleared and refreshed the panel at init; only clear our buffer */
-	cfb_framebuffer_clear(display_dev, false);
-
-	/* Pick the first font that is at most 24 px high */
-	uint8_t fw, fh;
-	int num_fonts = cfb_get_numof_fonts(display_dev);
-
-	for (int idx = 0; idx < num_fonts; idx++) {
-		if (cfb_get_font_size(display_dev, idx, &fw, &fh) == 0 && fh <= 24) {
-			cfb_framebuffer_set_font(display_dev, idx);
+	STRUCT_SECTION_COUNT(cfb_font, &num_fonts);
+	for (size_t idx = 0; idx < num_fonts; idx++) {
+		if (fonts[idx].height <= 24) {
+			active_font = &fonts[idx];
 			break;
 		}
 	}
 
+	fb_clear();
 	LOG_INF("WeAct 1.54\" E-Paper (200x200 SSD1681) initialized");
 	return 0;
+}
+
+static void redraw_active_scene(int scene, const struct epaper_msg *saved_msg,
+				bool eyes_closed, int dx, int dy)
+{
+	if (scene == 0) { /* SCENE_EYES */
+		draw_eyes_frame(dx, dy, eyes_closed, false, true);
+	} else if (scene == 1) { /* SCENE_EYES_SLEEP */
+		draw_eyes_frame(0, 0, true, true, true);
+	} else if (scene == 2) { /* SCENE_FOCUS */
+		draw_screen(saved_msg, true);
+	} else { /* SCENE_TEXT */
+		draw_text(saved_msg->main_line);
+	}
 }
 
 static void epaper_thread(void *p1, void *p2, void *p3)
@@ -310,16 +423,17 @@ static void epaper_thread(void *p1, void *p2, void *p3)
 	ARG_UNUSED(p2);
 	ARG_UNUSED(p3);
 
-	enum { SCENE_EYES, SCENE_EYES_SLEEP, SCENE_FOCUS, SCENE_TEXT } scene = SCENE_EYES;
+	enum { SCENE_EYES = 0, SCENE_EYES_SLEEP = 1, SCENE_FOCUS = 2, SCENE_TEXT = 3 } scene = SCENE_EYES;
 	char last_title[EPAPER_LINE_MAX_LEN] = "";
+	struct epaper_msg saved_msg = {0};
 	struct epaper_msg msg;
 	bool eyes_closed = false;
 	int gaze_step = 0;
 	static const int gaze_offsets[][2] = {
-		{0, 0},   /* look upper-left (like reference photo) */
-		{8, 0},   /* look center-right */
-		{4, 4},   /* look center */
-		{-3, 2},  /* look far left */
+		{0, 0},
+		{8, 0},
+		{4, 4},
+		{-3, 2},
 	};
 
 	if (display_setup() != 0) {
@@ -327,7 +441,8 @@ static void epaper_thread(void *p1, void *p2, void *p3)
 		return;
 	}
 
-	LOG_INF("Showing default companion eyes screen");
+	active_rot_deg = (int)atomic_get(&target_rot_deg);
+	LOG_INF("Showing default companion eyes screen (rot=%d deg)", active_rot_deg);
 	draw_eyes_frame(0, 0, false, false, true);
 
 	while (1) {
@@ -336,11 +451,31 @@ static void epaper_thread(void *p1, void *p2, void *p3)
 			: K_FOREVER;
 
 		if (k_msgq_get(&epaper_msgq, &msg, wait) == 0) {
-			/* Drain queue so we only render the latest state */
-			while (k_msgq_get(&epaper_msgq, &msg, K_NO_WAIT) == 0) {
+			/* Drain queue while keeping the latest non-rotate scene command if any */
+			struct epaper_msg next_msg;
+
+			while (k_msgq_get(&epaper_msgq, &next_msg, K_NO_WAIT) == 0) {
+				if (next_msg.type != EPAPER_MSG_ROTATE || msg.type == EPAPER_MSG_ROTATE) {
+					msg = next_msg;
+				}
 			}
 
-			if (msg.type == EPAPER_MSG_EYES) {
+			int desired_rot = (int)atomic_get(&target_rot_deg);
+			bool rot_changed = (desired_rot != active_rot_deg);
+
+			if (rot_changed) {
+				active_rot_deg = desired_rot;
+				LOG_INF("Display rotation updated to %d deg", active_rot_deg);
+			}
+
+			if (msg.type == EPAPER_MSG_ROTATE) {
+				if (rot_changed) {
+					int dx = gaze_offsets[gaze_step][0];
+					int dy = gaze_offsets[gaze_step][1];
+
+					redraw_active_scene(scene, &saved_msg, eyes_closed, dx, dy);
+				}
+			} else if (msg.type == EPAPER_MSG_EYES) {
 				scene = SCENE_EYES;
 				eyes_closed = false;
 				LOG_DBG("Switching to blinking eyes screen (full refresh)");
@@ -350,23 +485,31 @@ static void epaper_thread(void *p1, void *p2, void *p3)
 				LOG_INF("Entering zero-power sleeping eyes screen (Zzz)");
 				draw_eyes_frame(0, 0, true, true, true);
 			} else if (msg.type == EPAPER_MSG_SCREEN) {
-				/* Same focus screen (same title) -> fast partial update */
-				bool full = (scene != SCENE_FOCUS) ||
+				bool full = rot_changed ||
+					    (scene != SCENE_FOCUS) ||
 					    (strcmp(last_title, msg.title) != 0);
 
 				scene = SCENE_FOCUS;
+				saved_msg = msg;
 				copy_line(last_title, msg.title);
-				LOG_DBG("Screen: \"%s\" / \"%s\" / \"%s\" / %d%% (%s refresh)",
+				LOG_DBG("Screen: \"%s\" / \"%s\" / \"%s\" / %d%% (%s refresh, rot=%d)",
 					msg.title, msg.main_line, msg.sub_line, msg.progress_pct,
-					full ? "full" : "partial");
+					full ? "full" : "partial", active_rot_deg);
 				draw_screen(&msg, full);
 			} else {
 				scene = SCENE_TEXT;
+				saved_msg = msg;
 				LOG_DBG("Text: \"%s\"", msg.main_line);
 				draw_text(msg.main_line);
 			}
 		} else if (scene == SCENE_EYES) {
-			/* Periodic blink + subtle gaze animation (partial refresh) */
+			int desired_rot = (int)atomic_get(&target_rot_deg);
+			bool rot_changed = (desired_rot != active_rot_deg);
+
+			if (rot_changed) {
+				active_rot_deg = desired_rot;
+			}
+
 			eyes_closed = !eyes_closed;
 			int dx = gaze_offsets[gaze_step][0];
 			int dy = gaze_offsets[gaze_step][1];
@@ -374,7 +517,7 @@ static void epaper_thread(void *p1, void *p2, void *p3)
 			if (!eyes_closed) {
 				gaze_step = (gaze_step + 1) % ARRAY_SIZE(gaze_offsets);
 			}
-			draw_eyes_frame(dx, dy, eyes_closed, false, false);
+			draw_eyes_frame(dx, dy, eyes_closed, false, rot_changed);
 		}
 	}
 }
@@ -395,6 +538,24 @@ int epaper_display_start(void)
 
 	k_thread_name_set(tid, "epaper");
 	return 0;
+}
+
+void epaper_display_set_rotation(int rot_deg)
+{
+	if (rot_deg != 0 && rot_deg != 90 && rot_deg != 180 && rot_deg != 270) {
+		return;
+	}
+
+	atomic_val_t prev = atomic_set(&target_rot_deg, (atomic_val_t)rot_deg);
+
+	if ((int)prev != rot_deg && epaper_started) {
+		struct epaper_msg msg = {
+			.type = EPAPER_MSG_ROTATE,
+			.progress_pct = -1,
+		};
+
+		(void)k_msgq_put(&epaper_msgq, &msg, K_NO_WAIT);
+	}
 }
 
 int epaper_display_show_eyes(void)

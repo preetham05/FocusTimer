@@ -102,10 +102,38 @@ static void init_onboard_button(void)
 /* Timer state */
 static bool timer_running;
 static bool timer_complete_shown;
+static int timer_start_dir; /* +1 = started via CW turn, -1 = CCW turn, 0 = button */
 static int64_t timer_start_ms;
 static int64_t timer_end_ms;
 static int timer_total_min;
 static int last_logged_remaining_min;
+
+/*
+ * Compute E-Paper UI rotation (0 / 90 / 180 / 270 deg) from gravity in the
+ * sensor's YZ plane so text and eyes always appear right-side up:
+ *   - Home upright (Z ~= +9.8)         ->   0 deg
+ *   - Turned 90 deg CW (Y ~= +9.8)     -> 270 deg (counter-rotates UI 90 deg CCW)
+ *   - Turned 180 deg (Z ~= -9.8)       -> 180 deg
+ *   - Turned 90 deg CCW (Y ~= -9.8)    ->  90 deg (counter-rotates UI 90 deg CW)
+ * Returns -1 if the cube is tilted mid-air / near 45 deg.
+ */
+static int accel_to_display_rotation(double ay, double az)
+{
+	double abs_y = fabs(ay);
+	double abs_z = fabs(az);
+
+	if (abs_y < 5.0 && abs_z < 5.0) {
+		return -1;
+	}
+
+	if (abs_z > abs_y + 1.5) {
+		return (az >= 0.0) ? 0 : 180;
+	} else if (abs_y > abs_z + 1.5) {
+		return (ay >= 0.0) ? 270 : 90;
+	}
+
+	return -1;
+}
 
 /* Update the e-paper screen (drawn asynchronously by the epaper display thread) */
 static void epd_update_screen(const char *status_title, const char *main_line,
@@ -147,7 +175,7 @@ static int read_imu_xyz(const struct device *dev, double gyro_dps[3], double acc
 	return 0;
 }
 
-static int calibrate_imu_3axis(const struct device *dev, double bias_dps[3])
+static int calibrate_imu_3axis(const struct device *dev, double bias_dps[3], int *initial_rot_deg)
 {
 	double gyro_sum[3] = {0.0, 0.0, 0.0};
 	double accel_sum[3] = {0.0, 0.0, 0.0};
@@ -179,7 +207,14 @@ static int calibrate_imu_3axis(const struct device *dev, double bias_dps[3])
 		bias_dps[k] = gyro_sum[k] / ok;
 	}
 
-	LOG_INF("IMU resting accel: X=%.2f Y=%.2f Z=%.2f m/s^2", ax, ay, az);
+	int rot = accel_to_display_rotation(ay, az);
+
+	if (initial_rot_deg != NULL) {
+		*initial_rot_deg = (rot >= 0) ? rot : 0;
+	}
+
+	LOG_INF("IMU resting accel: X=%.2f Y=%.2f Z=%.2f m/s^2 (display rot=%d deg)",
+		ax, ay, az, (rot >= 0) ? rot : 0);
 	LOG_INF("Gyro bias: X=%.2f Y=%.2f Z=%.2f deg/s (active rotation axis: +X)",
 		bias_dps[0], bias_dps[1], bias_dps[2]);
 
@@ -212,6 +247,7 @@ static void stop_timer(const char *reason)
 
 	timer_running = false;
 	timer_complete_shown = false;
+	timer_start_dir = 0;
 	gpio_pin_set_dt(&led, 0);
 
 	LOG_INF("Timer stopped (%s) after %d:%02d (of %d minutes)",
@@ -224,10 +260,11 @@ static void stop_timer(const char *reason)
 static void handle_turn(double angle_cw_deg, const double raw_deg[3])
 {
 	double abs_angle = fabs(angle_cw_deg);
+	int turn_dir = (angle_cw_deg >= 0.0) ? 1 : -1;
 
 	LOG_INF("Turn detected: %.1f deg (%s) | raw [dX=%.1f, dY=%.1f, dZ=%.1f] deg",
 		angle_cw_deg,
-		angle_cw_deg >= 0 ? "clockwise" : "anticlockwise",
+		turn_dir > 0 ? "clockwise" : "anticlockwise",
 		raw_deg[0], raw_deg[1], raw_deg[2]);
 
 	if (abs_angle < MIN_TURN_DEG) {
@@ -235,21 +272,27 @@ static void handle_turn(double angle_cw_deg, const double raw_deg[3])
 		return;
 	}
 
-	if (angle_cw_deg < 0) {
-		if (timer_running) {
-			stop_timer("CCW turn");
-		} else if (timer_complete_shown) {
-			timer_complete_shown = false;
-			epaper_display_show_eyes();
-		} else {
-			LOG_INF("Anticlockwise turn ignored: no timer running");
+	/* If a timer is running, turning in the opposite direction stops it */
+	if (timer_running) {
+		if (timer_start_dir == 0 || turn_dir != timer_start_dir) {
+			stop_timer(turn_dir > 0 ? "CW reverse turn" : "CCW reverse turn");
+			return;
 		}
-		return;
+	} else if (timer_complete_shown) {
+		if (timer_start_dir == 0 || turn_dir != timer_start_dir) {
+			timer_complete_shown = false;
+			timer_start_dir = 0;
+			epaper_display_show_eyes();
+			return;
+		}
 	}
 
+	/* Idle (or restarting in the same direction): 90 deg = 15m, 180 deg = 30m in either direction */
 	if (abs_angle <= TURN_90_MAX_DEG) {
+		timer_start_dir = turn_dir;
 		start_timer(TIMER_SHORT_MIN);
 	} else if (abs_angle <= TURN_180_MAX_DEG) {
+		timer_start_dir = turn_dir;
 		start_timer(TIMER_LONG_MIN);
 	} else {
 		LOG_WRN("Turn of %.0f deg not recognized (use ~90 or ~180 deg)", abs_angle);
@@ -298,6 +341,7 @@ int main(void)
 {
 	const struct device *const mpu6050 = DEVICE_DT_GET_ONE(invensense_mpu6050);
 	double gyro_bias_dps[3] = {0.0, 0.0, 0.0};
+	int current_disp_rot = 0;
 	int ret;
 
 	if (gpio_is_ready_dt(&led)) {
@@ -311,10 +355,8 @@ int main(void)
 	init_onboard_button();
 #endif
 
-	/* Start E-Paper display thread (defaults to blinking companion eyes screen) */
-	epaper_display_start();
-
 	if (!device_is_ready(mpu6050)) {
+		epaper_display_start();
 		LOG_WRN("MPU-6050 device (%s) is not ready - running display demo without gyro",
 			mpu6050->name);
 		while (1) {
@@ -326,17 +368,25 @@ int main(void)
 	}
 
 	LOG_INF("Calibrating 3-axis IMU - keep the cube still...");
-	if (calibrate_imu_3axis(mpu6050, gyro_bias_dps) != 0) {
+	if (calibrate_imu_3axis(mpu6050, gyro_bias_dps, &current_disp_rot) != 0) {
 		LOG_ERR("IMU calibration failed");
+		epaper_display_start();
 		return 0;
 	}
-	LOG_INF("Calibration done. Turn CW 90d=15m, 180d=30m, CCW=stop");
+
+	/* Set initial upright rotation before starting display thread so first draw is upright */
+	epaper_display_set_rotation(current_disp_rot);
+	epaper_display_start();
+
+	LOG_INF("Calibration done. Turn 90d=15m, 180d=30m (CW or CCW); opposite turn=stop");
 
 	bool in_turn = false;
 	bool eyes_asleep = false;
 	double angle_cw_deg = 0.0;
 	double raw_turn_deg[3] = {0.0, 0.0, 0.0};
 	int still_ms = 0;
+	int pending_disp_rot = current_disp_rot;
+	int disp_rot_stable_samples = 0;
 	int64_t last_activity_ms = k_uptime_get();
 	int64_t last_us = k_ticks_to_us_near64(k_uptime_ticks());
 
@@ -351,14 +401,16 @@ int main(void)
 				stop_timer("BOOT button");
 			} else {
 				eyes_asleep = false;
+				timer_start_dir = 0;
 				start_timer(TIMER_SHORT_MIN);
 			}
 		}
 #endif
 
 		double g_raw[3];
+		double a_raw[3];
 
-		if (read_imu_xyz(mpu6050, g_raw, NULL) != 0) {
+		if (read_imu_xyz(mpu6050, g_raw, a_raw) != 0) {
 			LOG_WRN("MPU-6050 transient read glitch");
 			last_us = k_ticks_to_us_near64(k_uptime_ticks());
 			continue;
@@ -405,6 +457,26 @@ int main(void)
 					raw_turn_deg[k] = w[k] * dt;
 				}
 				still_ms = 0;
+				disp_rot_stable_samples = 0;
+			} else if (omega_3d < GESTURE_END_DPS) {
+				/* Also keep display upright if cube was slowly rotated onto another face */
+				int cand_rot = accel_to_display_rotation(a_raw[1], a_raw[2]);
+
+				if (cand_rot >= 0 && cand_rot != current_disp_rot) {
+					if (cand_rot == pending_disp_rot) {
+						disp_rot_stable_samples++;
+						if (disp_rot_stable_samples >= 20) {
+							current_disp_rot = cand_rot;
+							disp_rot_stable_samples = 0;
+							epaper_display_set_rotation(current_disp_rot);
+						}
+					} else {
+						pending_disp_rot = cand_rot;
+						disp_rot_stable_samples = 1;
+					}
+				} else {
+					disp_rot_stable_samples = 0;
+				}
 			}
 		} else {
 			angle_cw_deg += rate_cw * dt;
@@ -416,6 +488,16 @@ int main(void)
 				still_ms += (int)(dt * 1000.0);
 				if (still_ms >= GESTURE_END_MS) {
 					in_turn = false;
+
+					/* Update display orientation BEFORE queueing new timer/eyes screen */
+					int new_rot = accel_to_display_rotation(a_raw[1], a_raw[2]);
+
+					if (new_rot >= 0 && new_rot != current_disp_rot) {
+						current_disp_rot = new_rot;
+						epaper_display_set_rotation(current_disp_rot);
+					}
+					disp_rot_stable_samples = 0;
+
 					handle_turn(angle_cw_deg, raw_turn_deg);
 				}
 			} else {

@@ -73,6 +73,16 @@ int epaper_display_show_screen(const char *title, const char *main_line,
  */
 int epaper_display_show_text(const char *text);
 
+/**
+ * @brief Set the display image rotation (0, 90, 180, or 270 degrees CW)
+ *        so the UI stays upright as the cube is rotated onto different faces.
+ *
+ * If the rotation changed, queues a full-refresh redraw of the active scene.
+ *
+ * @param rot_deg 0, 90, 180, or 270
+ */
+void epaper_display_set_rotation(int rot_deg);
+
 #ifdef __cplusplus
 }
 #endif
